@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 import { tool, zodSchema, type ToolSet } from "ai";
 import { useAgentStore } from "@workbench/stores/use-agent-store";
+import { isModelRetryExhausted, modelRetryDelayMs } from "@infinite-canvas/shared/model-retry";
 import { buildCanvasToolRequest } from "@infinite-canvas/shared/canvas/tools/operations";
 import { compactCanvasState, readCanvasNodes, summarizeCanvasChanges, parseToolInput } from "@infinite-canvas/shared/canvas/tools/tools";
 import { toolDescriptions, toolInputSchemas, toolNames, type ToolName } from "@infinite-canvas/shared/canvas/tools/schemas";
@@ -21,7 +22,18 @@ export async function executeCanvasTool(name: ToolName, input: unknown, projectI
     if (isSiteTool(name)) return runSiteTool(name, args, { canvasSnapshot: snapshot, signal });
     const request = buildCanvasToolRequest(name, args, snapshot, nanoid);
     const ops = request.input.ops as CanvasAgentOp[];
-    const next = await context.applyOps(ops);
+    let next: Awaited<ReturnType<typeof context.applyOps>> | undefined;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+            next = await context.applyOps(ops);
+            break;
+        } catch (error) {
+            signal?.throwIfAborted();
+            if (isModelRetryExhausted(attempt)) throw error;
+            await new Promise<void>((resolve) => setTimeout(resolve, modelRetryDelayMs(attempt)));
+        }
+    }
+    if (!next) throw new Error("CANVAS_OPERATION_FAILED");
     signal?.throwIfAborted();
     if (useAgentStore.getState().canvasContext?.applyOps !== context.applyOps) throw new Error("CANVAS_CHANGED");
     useAgentStore.getState().setCanvasContext({ ...context, snapshot: next });

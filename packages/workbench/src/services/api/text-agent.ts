@@ -108,7 +108,7 @@ export async function runTextAgent(protocol: TextAgentProtocol, args: RunPluginA
         toolCallConcurrency: 1,
         onStepStart: args.onAgentStepStart,
         onStepEnd: args.onAgentStepEnd,
-        maxRetries: 0,
+        maxRetries: 2,
         maxOutputTokens: settings.maxOutputTokens,
         prepareStep: async ({ messages, steps }) => {
             signal?.throwIfAborted();

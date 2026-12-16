@@ -1,5 +1,6 @@
 import axios from "axios";
 import { ModelExecutionError, modelErrorMessages, type ModelErrorCode } from "@infinite-canvas/shared/model-http";
+import { isModelRetryExhausted, isRetryableModelHttpStatus, modelRetryDelayMs } from "@infinite-canvas/shared/model-retry";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
 import type { ModelExecutionConfig } from "@infinite-canvas/shared/model-execution";
 import { builtinCallScripts } from "./call-scripts/builtin.js";
@@ -41,6 +42,14 @@ function isAbort(error: unknown) {
     return axios.isCancel(error) || (error instanceof DOMException && error.name === "AbortError");
 }
 
+function retryableNetworkError(error: unknown): boolean {
+    if (axios.isAxiosError(error)) {
+        if (error.response) return isRetryableModelHttpStatus(error.response.status);
+        return error.code === "ECONNABORTED" || error.code === "ETIMEDOUT" || error.code === "ERR_NETWORK";
+    }
+    return error instanceof TypeError;
+}
+
 /** 尽量展示上游原始报错：服务错误说明 > 纯文本响应 > 请求失败原因；都拿不到时才用错误码的固定文案。 */
 export function toModelError(error: unknown, proxied?: ScriptHost["proxied"]) {
     if (error instanceof ModelExecutionError || isAbort(error)) return error;
@@ -55,6 +64,7 @@ export function toModelError(error: unknown, proxied?: ScriptHost["proxied"]) {
     else if (axios.isAxiosError(error) && error.response?.data?.error?.code === "invalid_api_key") code = "MODEL_INVALID_KEY";
     else if (status === 401 || status === 403) code = "MODEL_AUTH";
     else if (status === 429) code = "MODEL_LIMITED";
+    else if (status === 529) code = "MODEL_OVERLOADED";
     else if (status === 404) code = "MODEL_NOT_FOUND";
     else if (status === 502) code = "MODEL_BAD_GATEWAY";
     else if (status === 503) code = "MODEL_BUSY";
@@ -77,26 +87,36 @@ export async function executeModel<A extends ModelAction>(run: ModelRun & { acti
     if (action !== "video-query") assertCallScript(run.scripts, run.call, capability);
     const inputs = await run.inputs?.(signal);
     signal?.throwIfAborted();
-    const onDelta = run.onDelta && ((text: string) => { signal?.throwIfAborted(); run.onDelta!(text); });
+    let emittedDelta = false;
+    const onDelta = run.onDelta && ((text: string) => {
+        signal?.throwIfAborted();
+        emittedDelta = true;
+        run.onDelta!(text);
+    });
     let result: unknown;
-    try {
-        result = await runScript({
-            ...inputs,
-            capability,
-            script: run.call.script,
-            config: run.config,
-            prompt: run.prompt,
-            options: run.options,
-            signal,
-            onDelta,
-            onUpstream: run.onUpstream,
-            taskId: action === "video-query" ? run.taskId : undefined,
-        }, host);
-    } catch (error) {
-        if (action === "video-query" && axios.isAxiosError(error) && error.response?.status === 200 && error.response.data?.error) {
-            return { status: "failed", message: getModelErrorMessage(error.response.data) } as ModelResults[A];
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+            result = await runScript({
+                ...inputs,
+                capability,
+                script: run.call.script,
+                config: run.config,
+                prompt: run.prompt,
+                options: run.options,
+                signal,
+                onDelta,
+                onUpstream: run.onUpstream,
+                taskId: action === "video-query" ? run.taskId : undefined,
+            }, host);
+            break;
+        } catch (error) {
+            signal?.throwIfAborted();
+            if (action === "video-query" && axios.isAxiosError(error) && error.response?.status === 200 && error.response.data?.error) {
+                return { status: "failed", message: getModelErrorMessage(error.response.data) } as ModelResults[A];
+            }
+            if (emittedDelta || !retryableNetworkError(error) || isModelRetryExhausted(attempt)) throw toModelError(error, host.proxied);
+            await new Promise<void>((resolve) => setTimeout(resolve, modelRetryDelayMs(attempt)));
         }
-        throw toModelError(error, host.proxied);
     }
     signal?.throwIfAborted();
     return await normalizeResult(action, result, run, host) as ModelResults[A];

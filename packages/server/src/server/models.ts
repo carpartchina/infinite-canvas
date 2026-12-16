@@ -1,10 +1,11 @@
-import type { Express } from "express";
+import type { Express, Response as ExpressResponse } from "express";
 import { z } from "zod";
 import { createParser } from "eventsource-parser";
 import { fetchChannelModels } from "@infinite-canvas/model-runtime/channels";
 import { buildModelApiUrl } from "@infinite-canvas/model-runtime/script";
 import { channelsSchema, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { taskSubmissionSchema, localModelRequestSchema, modelErrorMessages, ModelExecutionError } from "@infinite-canvas/shared/model-http";
+import { isModelRetryExhausted, isRetryableModelHttpStatus, isRetryableModelStreamText, modelRetryDelayMs, retryAfterDelayMs } from "@infinite-canvas/shared/model-retry";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import type { ModelCallUpstream } from "@infinite-canvas/shared/model-calls";
 import { findChannelGroup, publicChannels, saveChannels } from "../models/channels.js";
@@ -20,6 +21,135 @@ import { requestSignal } from "./request-signal.js";
 async function logModelFailure(storage: FsStorage, line: string) {
     try { await appendFile(path.join(storage.directory, "private", "model-diagnostics.log"), `${new Date().toISOString()} ${line.slice(0, 1000)}\n`, "utf8"); }
     catch { /* 诊断日志失败不影响请求 */ }
+}
+
+function retryDelay(attempt: number) {
+    return new Promise<void>((resolve) => setTimeout(resolve, modelRetryDelayMs(attempt)));
+}
+
+function meaningfulAgentEvent(data: unknown): boolean {
+    if (!data || typeof data !== "object") return false;
+    const value = JSON.stringify(data).toLowerCase();
+    return value.includes("output_text.delta")
+        || value.includes("text.delta")
+        || value.includes("content_block_delta")
+        || value.includes("tool_call")
+        || value.includes("functioncall")
+        || value.includes('"content":"')
+        || value.includes('"text":"');
+}
+
+async function relayAgentStream(url: string, init: RequestInit, protocol: "responses" | "chat-completions" | "anthropic" | "gemini", res: ExpressResponse, signal: AbortSignal) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+        let response: Response;
+        try {
+            response = await fetchAgentResponse(url, init, signal);
+        } catch {
+            if (signal.aborted) return;
+            if (attempt < 3) { await retryDelay(attempt); continue; }
+            res.status(502).json({ error: { type: "api_error", code: "MODEL_NETWORK", message: modelErrorMessages.MODEL_NETWORK } });
+            return;
+        }
+        if (!response.ok) {
+            if (isRetryableModelHttpStatus(response.status) && attempt < 3) {
+                await response.body?.cancel();
+                await new Promise<void>((resolve) => setTimeout(resolve, retryAfterDelayMs(response.headers.get("retry-after"), modelRetryDelayMs(attempt))));
+                continue;
+            }
+            res.status(response.status).type(response.headers.get("content-type") ?? "application/json").send(await response.text());
+            return;
+        }
+        if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+            res.json(await response.json());
+            return;
+        }
+
+        let retryBeforeMeaningful = false;
+        let meaningful = false;
+        let completed = false;
+        let readerClosed = false;
+        let headersSent = false;
+        const pendingEvents: string[] = [];
+        const parser = createParser({ onEvent: (event) => {
+            if (event.data === "[DONE]") {
+                completed = true;
+                pendingEvents.push("data: [DONE]\n\n");
+                return;
+            }
+            let data: unknown;
+            try { data = JSON.parse(event.data); }
+            catch { data = event.data; }
+            if (!meaningful && isRetryableModelStreamText(event.data)) {
+                retryBeforeMeaningful = true;
+                return;
+            }
+            if (!meaningful && meaningfulAgentEvent(data)) meaningful = true;
+            const rendered = `${event.event ? `event: ${event.event}\n` : ""}data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
+            if (!headersSent) {
+                pendingEvents.push(rendered);
+                if (meaningful || completed) {
+                    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+                    res.flushHeaders();
+                    headersSent = true;
+                    for (const pending of pendingEvents.splice(0)) res.write(pending);
+                }
+            } else res.write(rendered);
+        } });
+        const decoder = new TextDecoder();
+        const reader = response.body?.getReader();
+        if (!reader) {
+            res.status(502).json({ error: { type: "api_error", code: "MODEL_FAILED", message: modelErrorMessages.MODEL_FAILED } });
+            return;
+        }
+        try {
+            for (;;) {
+                const chunk = await reader.read();
+                if (chunk.done) { readerClosed = true; break; }
+                parser.feed(decoder.decode(chunk.value, { stream: true }));
+                if (retryBeforeMeaningful) break;
+            }
+            if (!retryBeforeMeaningful) {
+                parser.feed(decoder.decode());
+                parser.reset({ consume: true });
+            }
+        } catch (error) {
+            if (signal.aborted) return;
+            if (!meaningful && !headersSent) retryBeforeMeaningful = true;
+            else if (!headersSent) res.status(502).json({ error: { type: "api_error", code: "MODEL_NETWORK", message: modelErrorMessages.MODEL_NETWORK } });
+            else {
+                const failure = protocol === "anthropic"
+                    ? { type: "error", error: { type: "api_error", code: "MODEL_FAILED", message: modelErrorMessages.MODEL_FAILED } }
+                    : protocol === "gemini"
+                        ? { error: { code: 500, status: "INTERNAL", message: modelErrorMessages.MODEL_FAILED } }
+                        : { type: "error", error: { type: "api_error", code: "MODEL_FAILED", message: modelErrorMessages.MODEL_FAILED } };
+                res.end(`event: error\ndata: ${JSON.stringify(failure)}\n\n`);
+            }
+        } finally {
+            await reader.cancel();
+            reader.releaseLock();
+        }
+        if (retryBeforeMeaningful) {
+            if (isModelRetryExhausted(attempt)) break;
+            await retryDelay(attempt);
+            continue;
+        }
+        if (!headersSent) {
+            if (readerClosed && completed) {
+                res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+                res.flushHeaders();
+                for (const pending of pendingEvents.splice(0)) res.write(pending);
+                res.end();
+            } else if (!meaningful) {
+                if (isModelRetryExhausted(attempt)) res.status(503).json({ error: { type: "api_error", code: "MODEL_BUSY", message: modelErrorMessages.MODEL_BUSY } });
+                else await retryDelay(attempt);
+            }
+        } else res.end();
+        if (headersSent || (readerClosed && completed)) return;
+    }
+}
+
+async function fetchAgentResponse(url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
+    return fetch(url, { ...init, signal });
 }
 
 export function mountModels(app: Express, storage: FsStorage, tasks: ModelTasks) {
@@ -122,32 +252,21 @@ export function mountModels(app: Express, storage: FsStorage, tasks: ModelTasks)
             const base = channel.baseUrl.replace(/\/+$/, "");
             const googleRoot = /\/v1(?:beta)?$/.test(base) ? base : `${base}/v1beta`;
             const url = protocol === "gemini" ? `${googleRoot}/models/${encodeURIComponent(model)}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}` : buildModelApiUrl(base, protocol === "responses" ? "/responses" : protocol === "anthropic" ? "/messages" : "/chat/completions");
-            const headers = protocol === "gemini" ? { "x-goog-api-key": group.apiKey } : protocol === "anthropic" ? { "x-api-key": group.apiKey, "anthropic-version": "2023-06-01" } : { Authorization: `Bearer ${group.apiKey}` };
-            const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers, ...input.data.protocolHeaders }, body: JSON.stringify(protocol === "gemini" ? body : { ...body, model }), signal });
-            if (!response.ok) return void res.status(response.status).type(response.headers.get("content-type") ?? "application/json").send(await response.text());
-            if (!response.headers.get("content-type")?.includes("text/event-stream")) {
-                const data = await response.json();
-                return void res.json(data);
-            }
-            res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
-            res.flushHeaders();
-            const parser = createParser({ onEvent: (event) => {
-                if (event.data === "[DONE]") { res.write("data: [DONE]\n\n"); return; }
-                const data = JSON.parse(event.data);
-                res.write(`${event.event ? `event: ${event.event}\n` : ""}data: ${JSON.stringify(data)}\n\n`);
-            } });
-            const decoder = new TextDecoder();
-            const reader = response.body!.getReader();
-            try {
-                for (;;) {
-                    const chunk = await reader.read();
-                    if (chunk.done) break;
-                    parser.feed(decoder.decode(chunk.value, { stream: true }));
-                }
-                parser.feed(decoder.decode());
-                parser.reset({ consume: true });
-            } finally { await reader.cancel(); reader.releaseLock(); }
-            res.end();
+            const upstreamHeaders = new Headers({ "content-type": "application/json" });
+            if (protocol === "gemini") upstreamHeaders.set("x-goog-api-key", group.apiKey);
+            else if (protocol === "anthropic") {
+                upstreamHeaders.set("x-api-key", group.apiKey);
+                upstreamHeaders.set("anthropic-version", "2023-06-01");
+            } else upstreamHeaders.set("Authorization", `Bearer ${group.apiKey}`);
+            if (input.data.protocolHeaders["anthropic-version"]) upstreamHeaders.set("anthropic-version", input.data.protocolHeaders["anthropic-version"]);
+            if (input.data.protocolHeaders["anthropic-beta"]) upstreamHeaders.set("anthropic-beta", input.data.protocolHeaders["anthropic-beta"]);
+            if (input.data.protocolHeaders["openai-beta"]) upstreamHeaders.set("openai-beta", input.data.protocolHeaders["openai-beta"]);
+            await relayAgentStream(url, {
+                method: "POST",
+                headers: upstreamHeaders,
+                body: JSON.stringify(protocol === "gemini" ? body : { ...body, model }),
+                signal,
+            }, protocol, res, signal);
         } catch (error) {
             if (signal.aborted) return;
             const detail = error instanceof Error ? `${error.message} ${String((error.cause as { code?: string } | undefined)?.code ?? "")}` : String(error);

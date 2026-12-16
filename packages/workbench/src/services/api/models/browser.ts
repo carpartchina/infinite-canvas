@@ -8,6 +8,7 @@ import { observeModels } from "./observe";
 import { ModelExecutionError, modelErrorMessages, type ModelMediaInput } from "@infinite-canvas/shared/model-http";
 import { imageToDataUrl } from "@workbench/services/image-storage";
 import { readMediaBlob } from "@workbench/services/file-storage";
+import { isModelRetryExhausted, isRetryableModelHttpStatus, modelRetryDelayMs, retryAfterDelayMs } from "@infinite-canvas/shared/model-retry";
 
 type ModelReference = { kind: "image"; media: ModelMediaInput } | { kind: "media"; media: ModelMediaInput; temporaryUrls: Map<string, Blob> };
 
@@ -47,11 +48,20 @@ export function createBrowserModels(): ModelAdapter {
     return observeModels({
         async fetchText(config, protocol, url, init) {
             const target = network.url(url);
-            try { return await fetch(target, init); }
-            catch (error) {
-                if (init?.signal?.aborted) throw error;
-                throw new Error(target === url ? "TEXT_NETWORK_FAILED" : "TEXT_PROXY_FAILED", { cause: error });
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+                let retryAfter: string | null = null;
+                try {
+                    const response = await fetch(target, init);
+                    if (!isRetryableModelHttpStatus(response.status) || isModelRetryExhausted(attempt)) return response;
+                    retryAfter = response.headers.get("retry-after");
+                    await response.body?.cancel();
+                } catch (error) {
+                    if (init?.signal?.aborted) throw error;
+                    if (isModelRetryExhausted(attempt)) throw new Error(target === url ? "TEXT_NETWORK_FAILED" : "TEXT_PROXY_FAILED", { cause: error });
+                }
+                await new Promise<void>((resolve) => setTimeout(resolve, retryAfterDelayMs(retryAfter, modelRetryDelayMs(attempt))));
             }
+            throw new Error(target === url ? "TEXT_NETWORK_FAILED" : "TEXT_PROXY_FAILED");
         },
         async generateImages({ call, images, ...request }, options) {
             return executeModel({ ...browserRun(call, options), ...request, action: "image", inputs: async (signal) => ({

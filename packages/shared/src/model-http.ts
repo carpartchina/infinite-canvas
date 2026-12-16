@@ -17,6 +17,7 @@ export const modelErrorMessages = {
     MODEL_NOT_FOUND: "接口地址不存在（404），请检查 Base URL 和模型选择",
     MODEL_BAD_GATEWAY: "网关错误（502），接口服务暂时不可用，请稍后重试",
     MODEL_BUSY: "服务繁忙（503），请稍后重试",
+    MODEL_OVERLOADED: "模型服务暂时过载，请稍后重试",
     MODEL_TIMEOUT: "请求超时，接口长时间没有返回，请稍后重试或更换渠道",
     MODEL_NETWORK: "Network Error",
     MODEL_TASK_INTERRUPTED: "本地程序已停止，生成结果未确认。请先检查已有结果，再决定是否重新生成。",
